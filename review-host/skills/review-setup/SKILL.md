@@ -158,13 +158,19 @@ Flags: `--repo` (required), `--slot` (required, int), `--org`, `--root`,
 
 | Code | Meaning |
 |---|---|
-| `0` | Complete: Git workspace ready **and** context collected without warnings. |
+| `0` | Complete: Git workspace ready **and** context collected without warnings. Non-blocking `notes` may still be present (see below). |
 | `1` | Workspace failed: PR could not be resolved, or Git setup failed. Nothing usable. |
 | `2` | Workspace ready, context warning: **the prepared Git worktree stays valid and usable** -- only context collection warned or failed. |
 | `3` | PR moved during context collection (iteration/merge commit changed underneath it). The slot stays ready at the fetched merge SHA; re-resolve and re-prepare for a coherent report. |
 | `4` | `PR_NOT_ACTIVE`: ADO confirms the PR is completed or abandoned. Skip it. Rejected before Git preparation; the existing slot is unchanged. |
 
 Exit `2` is not a setup failure. Do not discard the workspace on exit `2`.
+
+The report's `notes` list holds non-blocking gaps: currently only an earlier
+PR's title/description ("Historical PR N metadata is unavailable.") after its
+transient failures (timeout, connection, HTTP 429/5xx) were retried twice, or
+after a non-transient failure. Its commit-to-PR association is still reported.
+Notes never cause exit `2`; every entry in `warnings` still does.
 
 Exit `4` is a terminal-PR skip, not a retryable fetch failure. Do not reset or retry the slot solely for this result. Missing merge refs on active PRs, unknown statuses, and authentication/network failures are not classified as completed; normal errors remain exit `1`. The status check is a point-in-time observation; a PR completing after resolution can still produce a normal fetch failure. Callers must explicitly handle code `4`; older daemon callers may report it as a generic failure.
 

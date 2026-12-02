@@ -81,9 +81,9 @@ _OPERATION_MARKERS = (
 
 # Rewriting a whole working tree (`reset --hard`, `clean -ffdx`, `checkout`,
 # `worktree add`/`remove`) touches every file, so on a large repository over a
-# slow bind mount it can outlast `run_git`'s 300 s default: a sandboxed prepare
-# timed out in the nested `reset --hard` below. These calls get a longer limit;
-# fetches and reads keep the default.
+# slow mount it can take many minutes: a sandboxed prepare once timed out in the
+# nested `reset --hard` below at a fixed 300 s. These calls take no limit of their
+# own, only the rest of the phase's exec budget (review_common.phase_timeout).
 _WORKTREE_GIT_TIMEOUT = WORKTREE_GIT_TIMEOUT
 
 
