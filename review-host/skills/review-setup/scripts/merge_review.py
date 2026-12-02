@@ -1117,7 +1117,7 @@ def merge_review(
     *,
     dry_run: bool = False,
     max_depth: int = 1000000,
-    history_timeout: float = 300,
+    history_timeout: float | None = None,
     lock_timeout: float = 1200,
 ) -> dict:
     state = ReviewState(root, read_only=dry_run)
@@ -2945,7 +2945,8 @@ def main(argv=None) -> int:
     parser.add_argument("--root", help="Canonical review root (normally inferred from this script).")
     parser.add_argument("--dry-run", action="store_true", help="Inspect selection and active transaction without mutation or network.")
     parser.add_argument("--max-depth", type=int, default=1000000)
-    parser.add_argument("--history-timeout", type=float, default=300)
+    parser.add_argument("--history-timeout", type=float, default=None,
+                        help="Aggregate history budget in seconds (default: the rest of the exec budget).")
     parser.add_argument("--lock-timeout", type=float, default=1200)
     parser.add_argument("--abort", action="store_true", help="Abort this exact active merge and preserve its checkpoint.")
     parser.add_argument(

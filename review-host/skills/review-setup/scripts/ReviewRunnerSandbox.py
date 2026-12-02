@@ -187,6 +187,28 @@ if phase == 'review-repo-head':
     knowledge = entry[2] if len(entry) == 3 and entry[1] == 'tree' else None
     print(json.dumps({'head': head.stdout.strip(), 'knowledgeBaseTree': knowledge}))
     raise SystemExit(0)
+if phase == 'local-checkout':
+    # Reviewd:LocalCheckout. Runs in the review thread's own sandbox: a full checkout of the prepared merge in the
+    # container's own disk (/tmp), not the workspace mount, sharing the workspace source store's objects. The
+    # workspace lane stays sparse, and losing the container loses only this copy. Rerunning it (a resume, whose
+    # sandbox may be new) makes or moves the checkout to the merge.
+    store, merge, name = args.get('store'), args.get('merge'), args.get('name')
+    if not (isinstance(store, str) and store and isinstance(merge, str) and re.fullmatch(r'[0-9a-f]{40}', merge)
+            and isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name)):
+        raise SystemExit('local-checkout needs the source store, the prepared merge and the repository name.')
+    started = time.monotonic()
+    target = Path(os.environ.get('REVIEWD_LOCAL_ROOT') or '/tmp/review-local') / name
+    # The store belongs to the workspace's owner, which can differ from the sandbox user.
+    git = ['git', '-c', 'safe.directory=*']
+    steps = [] if (target / '.git').exists() else [
+        ['clone', '-q', '--shared', '--no-checkout', str((root / store).resolve()), str(target)]]
+    steps += [['-C', str(target), 'checkout', '-q', '-f', '--detach', merge], ['-C', str(target), 'clean', '-ffdxq']]
+    for step in steps:
+        done = subprocess.run(git + step, capture_output=True, text=True)
+        if done.returncode:
+            raise SystemExit(f'git {step[0] if step[0] != "-C" else step[2]} failed in {target}: ' + done.stderr.strip())
+    print(json.dumps({'path': str(target), 'head': merge, 'seconds': round(time.monotonic() - started, 1)}))
+    raise SystemExit(0)
 mark = marks / f"{args.get('stepOperation')}.agents"
 # Only a step the client can name, in the workspace repository, records a heartbeat a later step-stop can find.
 named = re.fullmatch(r'[0-9a-f]{32}', str(args.get('stepOperation'))) and not common.returncode
@@ -200,6 +222,30 @@ sys.path.insert(0, str(scripts))
 from review_common import ReviewError, ReviewState, SourcePool, repo_slug, safe_path, run_git_read
 from review_pool_admin import select_module_by_name
 
+if phase == 'warm':
+    # A cold slot's first checkout holds the shared outer Git lock for minutes on a slow workspace, so lanes that
+    # prepare together time each other out. The batch warms its slots one at a time before any lane starts; prepare
+    # then finds them ready. It warms only an idle slot, as prepare admits only one, and never repairs an owner.
+    from review_common import lock_session
+    from review_pool_admin import _pool_status
+    module = select_module_by_name(root, args['repo'])
+    slot = int(args['slot'])
+    writable = ReviewState(root)
+    pool = SourcePool(writable, module)
+    marker = writable.directory / 'reviewd-owners' / f'{pool.repo_key}-{slot}.json'
+    with lock_session(1200), writable.lock(shared=True, phase='reviewd-warm'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-warm'):
+        previous = json.loads(marker.read_text()) if marker.exists() else None
+        if previous and previous.get('state') != 'released':
+            reason = 'Native slot has an unreleased reviewd owner.'
+        elif writable.prepared_slot_path(pool.repo_key, slot).exists() or writable.load_pool_run(pool.repo_key, slot, dry_run=True) is not None:
+            reason = 'Native slot retains an owner.'
+        else:
+            status = _pool_status(root, module, slot)
+            reason = (status.get('reason') or status['status']) if status['status'] in ('occupied', 'blocked', 'partial') else None
+        result = {'status': 'skipped', 'reason': reason} if reason else {'status': 'warm', **pool.warm([slot])[0]}
+    print(json.dumps(result))
+    raise SystemExit(0)
+
 repo, pr, slot = args['repo'], int(args['pr']), int(args['slot'])
 state = ReviewState(root, read_only=True)
 module = select_module_by_name(root, repo)
@@ -208,6 +254,58 @@ pool = SourcePool(state, module)
 outer = safe_path(root, pool.slot_relative_path(slot))
 source = safe_path(outer, module['path'])
 directory = f'PRs/{repo_slug(repo)}-{pr}'
+
+
+def lane_sparsity(write):
+    """Reviewd:LocalCheckout keeps this lane's product checkout sparse (top-level files only) from the start.
+
+    The review reads its own full checkout (local-checkout), so the lane's files are never written to the mount.
+    Plain Git sparse checkout, switched on only for this step's Git commands: a new store takes the patterns from a
+    template, a new lane copies the store's on worktree add, and the kit's own reset applies a lane's patterns. With
+    the setting off, a lane left sparse gets full patterns, so the kit's reset fills it again. Pattern files change
+    only in prepare, once the slot is admitted as this step's (write); the kit reads context from Git objects, not
+    the lane's files.
+    """
+    local = os.environ.get('REVIEWD_LOCAL_CHECKOUT') == '1'
+    lane = None
+    if (source / '.git').exists():
+        found = subprocess.run(['git', '-C', str(source), 'rev-parse', '--path-format=absolute', '--git-path',
+                                'info/sparse-checkout'], capture_output=True, text=True)
+        lane = Path(found.stdout.strip()) if found.returncode == 0 and found.stdout.strip() else None
+    shared = pool.store / 'info' / 'sparse-checkout'
+    if not (local or (lane and lane.exists()) or shared.exists()):
+        return
+
+    def put(path, text):
+        if not path.exists() or path.read_text() != text:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fresh = path.with_name(path.name + f'.{os.getpid()}')
+            fresh.write_text(text)
+            os.replace(fresh, path)
+
+    patterns = '/*\n!/*/\n' if local else '/*\n'
+    config = [('core.sparseCheckout', 'true'), ('core.sparseCheckoutCone', 'true')]
+    if write:
+        template = marks.parent / 'reviewd-sparse-template'
+        if local:
+            put(template / 'info' / 'sparse-checkout', patterns)
+            config.append(('init.templateDir', str(template)))
+        if pool.store.is_dir():
+            if local:
+                put(shared, patterns)
+            else:
+                shared.unlink(missing_ok=True)
+        if lane and (local or lane.exists()):
+            put(lane, patterns)
+    count = GIT_CONFIG_BASE
+    for key, value in config:
+        os.environ[f'GIT_CONFIG_KEY_{count}'], os.environ[f'GIT_CONFIG_VALUE_{count}'] = key, value
+        count += 1
+    os.environ['GIT_CONFIG_COUNT'] = str(count)
+
+
+GIT_CONFIG_BASE = int(os.environ.get('GIT_CONFIG_COUNT') or '0')
+lane_sparsity(False)
 github = module['provider'] == 'github'
 if github:
     import review_github
@@ -942,6 +1040,7 @@ elif phase == 'prepare':
                                                           pool._verified_baseline()))
         atomic_json(marker, owned_marker(previous, args['claimToken'], pr))
         clear_stale_index_locks()
+    lane_sparsity(True)
     # The CLI does not expose prepare's lock_timeout. Use its existing route with a bounded
     # native-lock wait so overlapping source fetches contend locally, not at a batch gate.
     driver = """import sys
@@ -984,7 +1083,8 @@ raise SystemExit(review_setup.route(provider=provider, pr=int(sys.argv[3]), repo
             raise ReviewError('Incomplete baseline discussions.')
         baseline = [[thread['id'], comment['id']] for thread in values for comment in thread.get('comments', [])]
     print(json.dumps({'mergeSha': merge, 'contextPath': str(context.relative_to(root)),
-                      'reviewDirectory': str(folder.relative_to(root)), 'baselineComments': baseline}))
+                      'reviewDirectory': str(folder.relative_to(root)), 'baselineComments': baseline,
+                      'sourceStore': str(pool.store.resolve().relative_to(root.resolve()))}))
 elif phase == 'cleanup':
     from review_common import (atomic_json, lock_session, inspect_checkout_preservation,
                                preserve_checkout_generation, verify_preservation_archive,
@@ -1091,8 +1191,8 @@ elif phase == 'cleanup':
             previous['state'] = 'released'
             atomic_json(marker, previous)
             print(json.dumps({'claimToken': args['claimToken'], 'cleanBaselineVerified': True,
-                              'evidencePreserved': preserved is not None, 'preservation': preserved, 'reset': result,
-                              'forced': overrides}))
+                              'evidencePreserved': preserved is not None, 'evidenceDiscarded': throwaway,
+                              'preservation': preserved, 'reset': result, 'forced': overrides}))
 elif phase == 'verify' and args.get('shadow'):
     # A shadow review posts nothing (its conversation had read-only egress), so there is nothing on the PR to verify.
     # Its record is would_post.json: check it names the prepared revision and holds well-formed would-post comments.

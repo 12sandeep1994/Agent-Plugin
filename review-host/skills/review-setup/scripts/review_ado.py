@@ -32,6 +32,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 from review_common import (
@@ -42,6 +43,7 @@ from review_common import (
     ReviewError,
     ReviewState,
     SourcePool,
+    TransientProviderError,
     canonical_repo_name,
     discover_root,
     preflight,
@@ -126,7 +128,9 @@ def _run_az(extra_args: list[str], *, timeout: int) -> subprocess.CompletedProce
     argv = [python_exe, "-IBm", "azure.cli", *extra_args]
     try:
         return subprocess.run(argv, capture_output=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        raise TransientProviderError(f"Azure CLI invocation timed out: {_redact(str(exc))}") from None
+    except OSError as exc:
         raise ReviewError(f"Azure CLI invocation failed: {_redact(str(exc))}") from None
 
 
@@ -769,7 +773,7 @@ def _collect_file_changes(source_root, base_sha, head_sha, *, current_pr, contex
             "warnings": warnings, "complete": not warnings}
 
 
-def _resolve_origin_prs(client, snapshot, commits, *, max_commits=500):
+def _resolve_origin_prs(client, snapshot, commits, *, max_commits=500, sleep=time.sleep):
     """Resolve all associated PRs, without pretending association is a unique origin."""
     if max_commits < 1:
         raise ReviewError("Commit query limit must be positive.")
@@ -804,9 +808,10 @@ def _resolve_origin_prs(client, snapshot, commits, *, max_commits=500):
             for commit in batch:
                 mappings[commit]["status"] = "query-failed"
     numbers = sorted({number for mapping in mappings.values() for number in mapping["pr_ids"]})
+    notes = []
     for number in numbers:
         try:
-            raw = client.request("GET", f"{_repo_api(snapshot)}/pullRequests/{number}?{_API}")
+            raw = _get_historical_pr(client, snapshot, number, sleep=sleep)
             if not isinstance(raw, dict) or _positive_id(raw.get("pullRequestId")) != number:
                 raise ReviewError("Historical PR response has a mismatched ID.")
             pull_requests[str(number)] = {"id": number, "title": raw.get("title", ""), "description": raw.get("description", ""),
@@ -814,10 +819,27 @@ def _resolve_origin_prs(client, snapshot, commits, *, max_commits=500):
                                           "url": ((raw.get("_links") or {}).get("web") or {}).get("href") or raw.get("url", ""),
                                           "closed_date": raw.get("closedDate")}
         except ReviewError:
-            warnings.append(f"Historical PR {number} metadata is unavailable.")
+            # The commit-to-PR association above is already known; only this PR's title/description is missing,
+            # so it is a non-blocking note rather than a warning that makes setup exit 2.
+            notes.append(f"Historical PR {number} metadata is unavailable.")
             pull_requests[str(number)] = {"id": number, "status": "metadata-unavailable"}
-    _event("origin_prs_collected", commits=len(unique), pull_requests=len(pull_requests), warnings=len(warnings))
-    return {"commits": mappings, "pull_requests": pull_requests, "warnings": warnings, "complete": not warnings}
+    _event("origin_prs_collected", commits=len(unique), pull_requests=len(pull_requests), warnings=len(warnings), notes=len(notes))
+    return {"commits": mappings, "pull_requests": pull_requests, "warnings": warnings, "notes": notes, "complete": not warnings}
+
+
+_HISTORICAL_PR_RETRY_DELAYS = (1.0, 2.0)
+
+
+def _get_historical_pr(client, snapshot, number, *, sleep=time.sleep):
+    """GET one historical PR, retrying only transient transport failures (timeout, connection, HTTP 429/5xx)."""
+    for delay in (*_HISTORICAL_PR_RETRY_DELAYS, None):
+        try:
+            return client.request("GET", f"{_repo_api(snapshot)}/pullRequests/{number}?{_API}")
+        except TransientProviderError:
+            if delay is None:
+                raise
+            _event("historical_pr_retry", pull_request=number, delay_seconds=delay)
+            sleep(delay)
 
 
 def _history(changes, provenance):
@@ -846,6 +868,7 @@ def _build_context_report(client, snapshot, source_root, base_sha, *, context_li
     return {"snapshot": snapshot, "base_sha": base_sha, "collected_at": datetime.now(timezone.utc).isoformat(),
             "work_items": work_items, "files": changes["files"], "history": _history(changes, provenance),
             "warnings": work_items["warnings"] + changes["warnings"] + provenance["warnings"],
+            "notes": provenance["notes"],
             "complete": work_items["complete"] and changes["complete"] and provenance["complete"]}
 
 
@@ -918,6 +941,9 @@ def render_context_markdown(report: dict) -> str:
     if report.get("warnings"):
         lines.extend(["## Warnings / missing evidence", ""])
         lines.extend("- " + _text(warning) for warning in report["warnings"])
+    if report.get("notes"):
+        lines.extend(["", "## Notes (non-blocking)", ""])
+        lines.extend("- " + _text(note) for note in report["notes"])
     return "\n".join(lines).rstrip() + "\n"
 
 

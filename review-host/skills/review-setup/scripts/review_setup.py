@@ -11,6 +11,8 @@ the only edit this plan makes to this parser (ruling R11).
 
 Exit codes:
     0  complete: Git workspace ready and context collected without warnings.
+       The report's `notes` (e.g. a historical PR's title/description that
+       stayed unavailable after retry) are non-blocking and do not change this.
     1  workspace failure: the PR could not be resolved, or Git setup
        (`review_git_prepare.prepare()`) failed.
     2  workspace ready but context collection warned or failed -- the
@@ -73,6 +75,9 @@ def route(*, provider: ReviewProvider, pr: int, repo: str | None, slot: int, roo
         print(f"Context collection failed (Git workspace remains ready): {exc}", file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, sort_keys=True, default=str))
+    notes = report.get("notes") or []
+    if notes:
+        print(f"Context collected with {len(notes)} non-blocking note(s).", file=sys.stderr)
     warnings = report.get("warnings") or []
     if warnings or not report.get("complete", False):
         print(f"Context collected with {len(warnings)} warning(s).", file=sys.stderr)

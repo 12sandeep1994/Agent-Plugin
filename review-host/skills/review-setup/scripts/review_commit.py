@@ -28,8 +28,8 @@ from review_pool_admin import select_module_by_name
 
 def observe(repo: Path, *args: str) -> str:
     # Whole-tree diff/status/ls-files reads of the source run several times per commit;
-    # on a slow sandbox mount one can outlast the 300 s default, so all observations
-    # here share the worktree limit (cheap reads finish long before it).
+    # on a slow sandbox mount one can take many minutes, so none of them has a limit
+    # of its own: each may use the rest of the phase's exec budget.
     command = list(args)
     if command and command[0] == "diff":
         command.insert(1, "--no-ext-diff")

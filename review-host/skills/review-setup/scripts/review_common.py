@@ -43,6 +43,17 @@ class CommandNotStartedError(ReviewError):
     """Pre-spawn failure: this invocation definitely did not launch a command."""
 
 
+class TransientProviderError(ReviewError):
+    """A provider request failed in a way that may clear on retry: a timeout, a
+    connection failure, or HTTP 429/5xx. Authentication and other 4xx failures
+    are never raised as this type."""
+
+
+# curl exit codes for proxy/host resolution, connection, timeout, TLS handshake,
+# empty reply, and send/receive failures.
+_TRANSIENT_CURL_EXITS = frozenset({5, 6, 7, 28, 35, 52, 55, 56})
+
+
 class PullRequestMoved(ReviewError):
     """A provider's PR iteration or merge commit changed during context
     collection (Task 6): the Git content already fetched/prepared for this
@@ -278,6 +289,60 @@ class FetchProgress:
             self.failed = True
 
 
+# A reviewd phase runs as one sandbox exec, and the SandboxTools command bridge
+# refuses exec timeouts above 3500 s (FileBrowserController.ExecMaxTimeoutSeconds;
+# BackendReviewdSandbox clamps to it). Git calls therefore get no fixed
+# per-command limit: each may use whatever is left of the phase, less a margin
+# that lets the kit stop the call, record it and exit before the exec is killed.
+# The first kit process fixes the deadline at import and hands it to its child
+# processes (prepare's driver) through the environment; CLOCK_MONOTONIC is
+# system-wide on Linux, so the value means the same in every process.
+PHASE_BUDGET_ENV = "REVIEW_KIT_EXEC_BUDGET_SECONDS"
+PHASE_DEADLINE_ENV = "REVIEW_KIT_PHASE_DEADLINE"
+DEFAULT_PHASE_BUDGET = 3500.0
+PHASE_MARGIN = 60.0
+
+
+def _phase_budget() -> float:
+    try:
+        budget = float(os.environ.get(PHASE_BUDGET_ENV) or DEFAULT_PHASE_BUDGET)
+    except ValueError:
+        return DEFAULT_PHASE_BUDGET
+    return budget if PHASE_MARGIN < budget <= 86400 else DEFAULT_PHASE_BUDGET
+
+
+def _start_phase_deadline() -> float:
+    now = time.monotonic()
+    budget = _phase_budget()
+    try:
+        inherited = float(os.environ.get(PHASE_DEADLINE_ENV) or "nan")
+    except ValueError:
+        inherited = float("nan")
+    # Accept only a deadline a parent within budget could have set; NaN fails both comparisons.
+    if now - 86400 < inherited <= now + budget - PHASE_MARGIN:
+        return inherited
+    deadline = now + budget - PHASE_MARGIN
+    os.environ[PHASE_DEADLINE_ENV] = repr(deadline)
+    return deadline
+
+
+_PHASE_DEADLINE = _start_phase_deadline()
+
+
+def phase_remaining() -> float:
+    """Seconds this phase's Git calls may still use; at most the exec budget less the margin."""
+    return _PHASE_DEADLINE - time.monotonic()
+
+
+def phase_timeout(timeout: float | None = None) -> float:
+    """`timeout` (None: no cap of its own) clamped to the phase budget. Raises before any spawn once it is spent."""
+    remaining = phase_remaining()
+    if remaining <= 0:
+        raise CommandNotStartedError(
+            f"The phase's {_phase_budget():g}s exec budget is spent; no Git command was started.")
+    return remaining if timeout is None else min(timeout, remaining)
+
+
 _FETCH_SESSION = ContextVar("review_fetch_session", default=None)
 
 
@@ -312,11 +377,18 @@ class FetchSession:
 
 
 @contextmanager
-def fetch_session(timeout: float = 300, *, log: bool = False):
+def fetch_session(timeout: float | None = None, *, log: bool = False):
+    """A shared history-operation budget: `timeout` (None: the whole remaining phase), never past the phase."""
     existing = _FETCH_SESSION.get()
     if existing is not None:
         yield existing
         return
+    if timeout is not None:
+        FetchSession(timeout, None)
+    try:
+        timeout = phase_timeout(timeout)
+    except CommandNotStartedError as exc:
+        raise ReviewError(str(exc)) from None
     progress = FetchProgress() if log else None
     session = FetchSession(timeout, progress)
     token = _FETCH_SESSION.set(session)
@@ -2885,15 +2957,16 @@ def _gate_unscoped_push(args: list[str]) -> None:
 
 # Git calls that visit every file of a working tree (`reset --hard`, `clean`,
 # `checkout`, `worktree add`/`remove`, and whole-tree `diff`/`status`/`ls-files`
-# observations) can outlast the 300 s default on a large repository over a slow
-# bind mount: on a sandbox's 9p /workspace a cold `diff --name-only` of a
-# 6.5k-file source took 295 s. Callers opt into this longer limit per call.
-WORKTREE_GIT_TIMEOUT = 900.0
+# observations) can take many minutes on a large repository over a slow mount:
+# a cold `diff --name-only` of a 6.5k-file source took 295 s on 9p, and a warm
+# `worktree add` on Blob outlasted 300 s. They take no cap of their own, only the
+# phase budget (`phase_timeout`), like every other Git call that passes no timeout.
+WORKTREE_GIT_TIMEOUT = None
 
 
 def run_git(repo: Path, args: list[str], check: bool = True, *,
             read_only: bool = False, input_data: bytes | None = None,
-            timeout: float = 300, progress: FetchProgress | None = None,
+            timeout: float | None = None, progress: FetchProgress | None = None,
             git_binary: str = "git",
             extra_env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess:
     # Do not echo stderr: remote helpers can include credential-bearing URLs.
@@ -2920,6 +2993,8 @@ def run_git(repo: Path, args: list[str], check: bool = True, *,
     environment["GIT_OPTIONAL_LOCKS"] = "0"
     if extra_env:
         environment.update(extra_env)
+    # No timeout means the rest of the phase; an explicit one never runs past it.
+    timeout = phase_timeout(timeout)
     session = _FETCH_SESSION.get()
     if session is not None and session.deadline is not None:
         try:
@@ -2938,7 +3013,7 @@ def run_git(repo: Path, args: list[str], check: bool = True, *,
 def run_git_read(repo: Path, args: list[str], check: bool = True, *,
                   git_binary: str = "git",
                   extra_env: Mapping[str, str] | None = None,
-                  timeout: float = 300) -> subprocess.CompletedProcess:
+                  timeout: float | None = None) -> subprocess.CompletedProcess:
     """Run a Git observation with optional lock/index refreshes disabled."""
     return run_git(repo, args, check=check, read_only=True, timeout=timeout,
                    git_binary=git_binary, extra_env=extra_env)
@@ -4174,10 +4249,13 @@ class AdoClient:
                 args += [url]
                 try:
                     result = subprocess.run(args, input=payload, capture_output=True, timeout=self.timeout + 5)
-                except (OSError, subprocess.TimeoutExpired):
+                except subprocess.TimeoutExpired:
+                    raise TransientProviderError("ADO transport timed out; check sandbox proxy connectivity.") from None
+                except OSError:
                     raise ReviewError("ADO transport failed; check sandbox proxy connectivity.") from None
                 if result.returncode:
-                    raise ReviewError(f"ADO transport failed (curl exit {result.returncode}); no response or credentials logged.")
+                    error = TransientProviderError if result.returncode in _TRANSIENT_CURL_EXITS else ReviewError
+                    raise error(f"ADO transport failed (curl exit {result.returncode}); no response or credentials logged.")
                 try:
                     status = int(result.stdout)
                 except ValueError:
@@ -4198,7 +4276,8 @@ class AdoClient:
                     time.sleep(min(30, int(delay)) if delay.isdigit() else min(2 ** attempt, 8))
                     continue
                 if not 200 <= status < 300:
-                    raise ReviewError(f"ADO query failed (HTTP {status}); the resource may be inaccessible or unavailable.")
+                    error = TransientProviderError if status == 429 or 500 <= status < 600 else ReviewError
+                    raise error(f"ADO query failed (HTTP {status}); the resource may be inaccessible or unavailable.")
                 try:
                     return json.loads(output.read_bytes())
                 except (ValueError, OSError):
@@ -4249,7 +4328,7 @@ def read_submodules(root: Path, *, read_only: bool = False) -> list[dict]:
 
 def git_status(repo: Path, *, read_only: bool = False) -> list[tuple[str, str]]:
     # Whole-tree scans: prepare's postconditions and reviewd's slot admission run these on the outer
-    # worktree, so they share the worktree limit (a cold scan on a slow mount outlasted 300 s).
+    # worktree; a cold scan on a slow mount outlasted 300 s, so they take only the phase budget.
     runner = run_git_read if read_only else run_git
     raw = runner(repo, ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
                  timeout=WORKTREE_GIT_TIMEOUT).stdout
@@ -6340,12 +6419,51 @@ class SourcePool:
         finally:
             os.close(directory)
 
+    # The pool-state fields only baseline publication writes. History priming and maintenance write others, outside it.
+    _PUBLICATION_FIELDS = ("baseline_sha", "verified_at", "fetch_depth")
+
+    def _rebind_publication_intent(self, intent: dict, state: dict, refs_state: str) -> dict:
+        """Bind a leftover intent to the pool state as it is now, when its baseline fields still say where it stands.
+
+        The intent snapshots the whole state, so a write to any other field made it unfinishable, and with no way to
+        clear it every later publication refused: on NPD this held a repository's slots for hours. The caller holds the
+        exclusive store lock, so no publisher is mid-step; the other fields are another writer's, or a step whose
+        intent update a slow mount lost.
+        """
+        if state in (intent["expected_state"], intent["target_state"]):
+            return intent
+        if self._state_value(state, {}) != state:
+            return intent
+        rebound = dict(intent)
+        baseline = state.get("baseline_sha")
+        if baseline == intent["expected_old_sha"]:
+            published = {
+                key: intent["target_state"][key]
+                for key in self._PUBLICATION_FIELDS
+                if key in intent["target_state"]
+            }
+            rebound["expected_state"] = state
+            rebound["target_state"] = self._state_value(state, published)
+        elif baseline == intent["target_sha"] and refs_state == "after":
+            rebound["target_state"] = state
+        else:
+            return intent
+        return self._write_publication_intent(rebound, intent["phase"])
+
     def _finish_publication_intent(self, intent: dict) -> None:
         phase = intent["phase"]
         refs_state = self._publication_refs_state(intent)
         state = self._read_state()
+        intent = self._rebind_publication_intent(intent, state, refs_state)
         state_is_old = state == intent["expected_state"]
         state_is_target = state == intent["target_state"]
+        if refs_state == "after" and state_is_old != state_is_target:
+            # Under the exclusive store lock the refs and state show how far an interrupted publisher got, even when
+            # its last intent update was lost.
+            if phase == "prepared" and state_is_target:
+                phase = "refs-applied"
+            elif phase == "state-applied" and state_is_old:
+                phase = "refs-applied"
         if phase == "prepared":
             if not state_is_old:
                 raise ReviewError("Baseline publication state does not match prepared intent.")

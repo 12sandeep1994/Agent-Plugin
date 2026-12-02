@@ -21,6 +21,23 @@ def require(condition, code, message):
         raise Blocked(code, message)
 
 
+# Git gets no fixed limit: each call may use what is left of this exec, which the SandboxTools bridge caps at
+# 3500 s, less a margin to report before the exec is killed (as review_common.phase_timeout does for the kit).
+def _exec_budget():
+    try:
+        budget = float(os.environ.get('REVIEW_KIT_EXEC_BUDGET_SECONDS') or 3500)
+    except ValueError:
+        return 3500.0
+    return budget if 60 < budget <= 86400 else 3500.0
+
+
+GIT_DEADLINE = time.monotonic() + _exec_budget() - 60
+
+
+def git_timeout():
+    return max(1.0, GIT_DEADLINE - time.monotonic())
+
+
 def safe_output(value):
     value = re.sub(r'(https?://)[^/\s]+@', r'\1[redacted]@', value)
     value = re.sub(r'(?i)(authorization\s*[:=]\s*|bearer\s+|token\s*[:=]\s*)\S+',
@@ -53,7 +70,7 @@ def run(argv, directory, timeout=120):
 
 
 def git(directory, *arguments, allow_failure=False):
-    result, raw = run(['git', *arguments], directory)
+    result, raw = run(['git', *arguments], directory, git_timeout())
     require(allow_failure or result['exitCode'] == 0, 'GIT_FAILED',
             'Git command failed: ' + ' '.join(arguments[:2]) + '. ' + result['stderr'])
     return raw.strip(), result
@@ -313,7 +330,7 @@ def prepare(root, args):
     directory = source_directory(root, args, create=True)
     # --no-local prevents local hardlinks/object sharing, including local manual fixtures.
     cloned, _ = run(['git', 'clone', '--no-local', '--no-hardlinks', '--no-checkout',
-                     '--', args['repoUrl'], str(directory)], root)
+                     '--', args['repoUrl'], str(directory)], root, git_timeout())
     require(cloned['exitCode'] == 0, 'CLONE_FAILED', 'Clone failed; preserve the operation for inspection.')
     checkout(directory)
     git(directory, 'fetch', '--no-tags', 'origin',
