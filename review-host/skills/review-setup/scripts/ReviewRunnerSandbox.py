@@ -1073,13 +1073,15 @@ elif phase == 'prepare':
     lane_sparsity(True)
     # The CLI does not expose prepare's lock_timeout. Use its existing route with a bounded
     # native-lock wait so overlapping source fetches contend locally, not at a batch gate.
+    # One fetch on a slow mount can hold the source lock for minutes, so a 120 s wait failed
+    # queued lanes outright; 600 s stays well inside the prepare step's exec ceiling.
     driver = """import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import review_setup
 from review_git_prepare import prepare
 from review_github import select_provider
-review_setup.prepare = lambda **kwargs: prepare(**kwargs, lock_timeout=120)
+review_setup.prepare = lambda **kwargs: prepare(**kwargs, lock_timeout=600)
 provider = select_provider(Path.cwd(), sys.argv[4], org=sys.argv[2] or None, transport='gateway')
 raise SystemExit(review_setup.route(provider=provider, pr=int(sys.argv[3]), repo=sys.argv[4], slot=int(sys.argv[5]), root=Path.cwd()))
 """
