@@ -203,11 +203,27 @@ if phase == 'local-checkout':
     steps = [] if (target / '.git').exists() else [
         ['clone', '-q', '--shared', '--no-checkout', str((root / store).resolve()), str(target)]]
     steps += [['-C', str(target), 'checkout', '-q', '-f', '--detach', merge], ['-C', str(target), 'clean', '-ffdxq']]
+    # The shared session wrote the merge's objects through its own mount; this session's mount sees them only once
+    # that mount has uploaded them and this one's directory cache has expired. Wait for them, bounded, rather than
+    # failing the review on a lag.
+    deadline = started + float(os.environ.get('REVIEWD_LOCAL_CHECKOUT_WAIT') or 900)
+    missing = re.compile(r'unable to read|bad object|not a valid object|reference is not a tree|could not parse '
+                         r'object|missing (blob|tree|commit)|did not match any|unknown revision')
+    waited, attempts = 0.0, 0
     for step in steps:
-        done = subprocess.run(git + step, capture_output=True, text=True)
-        if done.returncode:
-            raise SystemExit(f'git {step[0] if step[0] != "-C" else step[2]} failed in {target}: ' + done.stderr.strip())
-    print(json.dumps({'path': str(target), 'head': merge, 'seconds': round(time.monotonic() - started, 1)}))
+        while True:
+            done = subprocess.run(git + step, capture_output=True, text=True)
+            attempts += 1
+            if not done.returncode:
+                break
+            pause = min(30.0, 5.0 * attempts, deadline - time.monotonic())
+            if not missing.search(done.stderr) or pause <= 0:
+                raise SystemExit(f'git {step[0] if step[0] != "-C" else step[2]} failed in {target}'
+                                 f' after {waited:.0f} s waiting for the store: ' + done.stderr.strip())
+            time.sleep(pause)
+            waited += pause
+    print(json.dumps({'path': str(target), 'head': merge, 'seconds': round(time.monotonic() - started, 1),
+                      'visibilityWaitSeconds': round(waited, 1)}))
     raise SystemExit(0)
 mark = marks / f"{args.get('stepOperation')}.agents"
 # Only a step the client can name, in the workspace repository, records a heartbeat a later step-stop can find.
@@ -284,7 +300,12 @@ if phase == 'warm':
     writable = ReviewState(root)
     pool = SourcePool(writable, module)
     marker = writable.directory / 'reviewd-owners' / f'{pool.repo_key}-{slot}.json'
+    history = None
     with lock_session(1200), writable.lock(shared=True, phase='reviewd-warm'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-warm'):
+        if args.get('historyDepth'):
+            # Reviewd:HistoryDepth: deepen the shared store's baseline once, before any lane, so blame over a PR's
+            # base lines reaches their origin instead of stopping setup with shallow-history warnings (exit 2).
+            history = pool.prime_history(depth=int(args['historyDepth']))
         previous = json.loads(marker.read_text()) if marker.exists() else None
         if previous and previous.get('state') != 'released':
             reason = 'Native slot has an unreleased reviewd owner.'
@@ -298,6 +319,8 @@ if phase == 'warm':
             source = safe_path(safe_path(root, pool.slot_relative_path(slot)), module['path'])
             lane_sparsity(True)
         result = {'status': 'skipped', 'reason': reason} if reason else {'status': 'warm', **pool.warm([slot])[0]}
+    if history is not None:
+        result['history'] = history
     print(json.dumps(result))
     raise SystemExit(0)
 
@@ -1066,8 +1089,11 @@ raise SystemExit(review_setup.route(provider=provider, pr=int(sys.argv[3]), repo
             warnings = json.loads(setup.stdout).get('warnings') or []
         except (ValueError, AttributeError):
             warnings = []
+        # Warnings first, once each: callers keep only the tail, which must still show setup's own stderr.
+        unique = list(dict.fromkeys(warnings))
         raise ReviewError(f'Setup stopped with exit {setup.returncode}; preserve the slot and inspect it.\n'
-                          + setup.stderr[-4000:] + ''.join(f'\nWarning: {w}' for w in warnings[:20]))
+                          + f'{len(warnings)} context warning(s), {len(unique)} distinct:'
+                          + ''.join(f'\nWarning: {w}' for w in unique[:10]) + '\n' + setup.stderr[-4000:])
     report = json.loads(setup.stdout)
     snapshot = report.get('snapshot') or {}
     if report.get('complete') is not True or snapshot.get('head_sha') != args['head']:
