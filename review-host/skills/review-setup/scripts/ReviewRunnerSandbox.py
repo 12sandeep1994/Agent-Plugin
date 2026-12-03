@@ -187,6 +187,46 @@ if phase == 'review-repo-head':
     knowledge = entry[2] if len(entry) == 3 and entry[1] == 'tree' else None
     print(json.dumps({'head': head.stdout.strip(), 'knowledgeBaseTree': knowledge}))
     raise SystemExit(0)
+def folder_manifest(folder):
+    # {relative path: sha256} of the regular files the review commit archives: a nested repository and setup history
+    # are set aside before the commit, so they are left out here too.
+    found, folder = {}, Path(folder)
+    for current, dirs, files in os.walk(folder):
+        here = Path(current)
+        if here != folder and '.git' in dirs + files:
+            dirs[:] = []
+            continue
+        dirs[:] = [name for name in dirs if name != '.git']
+        for name in files:
+            path = here / name
+            if name == '.git' or (here == folder and re.fullmatch(r'setup-history.*\.json', name)):
+                continue
+            if path.is_file() and not path.is_symlink():
+                found[path.relative_to(folder).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return found
+
+
+def await_files(folder, expected, limit, poll=10.0):
+    # Until every expected file reads back here with the same content (extra files are fine), or the limit is spent.
+    # Returns (seconds waited, the files still missing or different).
+    started = time.monotonic()
+    while True:
+        seen = folder_manifest(folder) if Path(folder).is_dir() else {}
+        unmatched = sorted(name for name, digest in expected.items() if seen.get(name) != digest)
+        waited = time.monotonic() - started
+        if not unmatched or waited >= limit:
+            return waited, unmatched
+        time.sleep(min(poll, max(0.0, limit - waited)))
+
+
+if phase == 'review-manifest':
+    # Reviewd:LocalCheckout. Runs in the review thread's own sandbox, which wrote the PR folder through its own mount:
+    # the files as the reviewer left them, which the shared session's commit waits to see (await-artifacts).
+    folder = args.get('directory')
+    if not (isinstance(folder, str) and folder.startswith('/workspace/') and '..' not in Path(folder).parts):
+        raise SystemExit('review-manifest needs the PR folder under /workspace.')
+    print(json.dumps({'files': folder_manifest(Path(folder)) if Path(folder).is_dir() else {}}))
+    raise SystemExit(0)
 if phase == 'local-checkout':
     # Reviewd:LocalCheckout. Runs in the review thread's own sandbox: a full checkout of the prepared merge in the
     # container's own disk (/tmp), not the workspace mount, sharing the workspace source store's objects. The
@@ -1254,6 +1294,16 @@ elif phase == 'verify':
     if merged:
         result['mergedFollowUp'] = merged_follow_up(folder, args['head'])
     print(json.dumps(result))
+elif phase == 'await-artifacts':
+    # Reviewd:LocalCheckout. The reviewer wrote the PR folder from its own session, whose mount can upload those
+    # files after this session last listed the folder; committing then sees a folder that changes under it. Wait,
+    # bounded, until every file the reviewer's session reported (review-manifest) reads back here with the same
+    # content. This never fails: the commit's own inventory check still guards what is archived.
+    folder = safe_path(outer, directory)
+    waited, unmatched = await_files(folder, args.get('files') or {},
+                                    float(os.environ.get('REVIEWD_ARTIFACT_WAIT', '900')))
+    print(json.dumps({'waitSeconds': round(waited, 1), 'expected': len(args.get('files') or {}),
+                      'unmatched': unmatched[:20], 'unmatchedCount': len(unmatched)}))
 elif phase == 'commit':
     inspect_prepared()
     clear_stale_index_locks()
