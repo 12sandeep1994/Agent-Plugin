@@ -222,40 +222,6 @@ sys.path.insert(0, str(scripts))
 from review_common import ReviewError, ReviewState, SourcePool, repo_slug, safe_path, run_git_read
 from review_pool_admin import select_module_by_name
 
-if phase == 'warm':
-    # A cold slot's first checkout holds the shared outer Git lock for minutes on a slow workspace, so lanes that
-    # prepare together time each other out. The batch warms its slots one at a time before any lane starts; prepare
-    # then finds them ready. It warms only an idle slot, as prepare admits only one, and never repairs an owner.
-    from review_common import lock_session
-    from review_pool_admin import _pool_status
-    module = select_module_by_name(root, args['repo'])
-    slot = int(args['slot'])
-    writable = ReviewState(root)
-    pool = SourcePool(writable, module)
-    marker = writable.directory / 'reviewd-owners' / f'{pool.repo_key}-{slot}.json'
-    with lock_session(1200), writable.lock(shared=True, phase='reviewd-warm'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-warm'):
-        previous = json.loads(marker.read_text()) if marker.exists() else None
-        if previous and previous.get('state') != 'released':
-            reason = 'Native slot has an unreleased reviewd owner.'
-        elif writable.prepared_slot_path(pool.repo_key, slot).exists() or writable.load_pool_run(pool.repo_key, slot, dry_run=True) is not None:
-            reason = 'Native slot retains an owner.'
-        else:
-            status = _pool_status(root, module, slot)
-            reason = (status.get('reason') or status['status']) if status['status'] in ('occupied', 'blocked', 'partial') else None
-        result = {'status': 'skipped', 'reason': reason} if reason else {'status': 'warm', **pool.warm([slot])[0]}
-    print(json.dumps(result))
-    raise SystemExit(0)
-
-repo, pr, slot = args['repo'], int(args['pr']), int(args['slot'])
-state = ReviewState(root, read_only=True)
-module = select_module_by_name(root, repo)
-repo = module['path'].split('/')[-1]
-pool = SourcePool(state, module)
-outer = safe_path(root, pool.slot_relative_path(slot))
-source = safe_path(outer, module['path'])
-directory = f'PRs/{repo_slug(repo)}-{pr}'
-
-
 def lane_sparsity(write):
     """Reviewd:LocalCheckout keeps this lane's product checkout sparse (top-level files only) from the start.
 
@@ -305,6 +271,44 @@ def lane_sparsity(write):
 
 
 GIT_CONFIG_BASE = int(os.environ.get('GIT_CONFIG_COUNT') or '0')
+
+
+if phase == 'warm':
+    # A cold slot's first checkout holds the shared outer Git lock for minutes on a slow workspace, so lanes that
+    # prepare together time each other out. The batch warms its slots one at a time before any lane starts; prepare
+    # then finds them ready. It warms only an idle slot, as prepare admits only one, and never repairs an owner.
+    from review_common import lock_session
+    from review_pool_admin import _pool_status
+    module = select_module_by_name(root, args['repo'])
+    slot = int(args['slot'])
+    writable = ReviewState(root)
+    pool = SourcePool(writable, module)
+    marker = writable.directory / 'reviewd-owners' / f'{pool.repo_key}-{slot}.json'
+    with lock_session(1200), writable.lock(shared=True, phase='reviewd-warm'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-warm'):
+        previous = json.loads(marker.read_text()) if marker.exists() else None
+        if previous and previous.get('state') != 'released':
+            reason = 'Native slot has an unreleased reviewd owner.'
+        elif writable.prepared_slot_path(pool.repo_key, slot).exists() or writable.load_pool_run(pool.repo_key, slot, dry_run=True) is not None:
+            reason = 'Native slot retains an owner.'
+        else:
+            status = _pool_status(root, module, slot)
+            reason = (status.get('reason') or status['status']) if status['status'] in ('occupied', 'blocked', 'partial') else None
+        if not reason:
+            # Reviewd:LocalCheckout: the store and the lane take sparse patterns before the first checkout.
+            source = safe_path(safe_path(root, pool.slot_relative_path(slot)), module['path'])
+            lane_sparsity(True)
+        result = {'status': 'skipped', 'reason': reason} if reason else {'status': 'warm', **pool.warm([slot])[0]}
+    print(json.dumps(result))
+    raise SystemExit(0)
+
+repo, pr, slot = args['repo'], int(args['pr']), int(args['slot'])
+state = ReviewState(root, read_only=True)
+module = select_module_by_name(root, repo)
+repo = module['path'].split('/')[-1]
+pool = SourcePool(state, module)
+outer = safe_path(root, pool.slot_relative_path(slot))
+source = safe_path(outer, module['path'])
+directory = f'PRs/{repo_slug(repo)}-{pr}'
 lane_sparsity(False)
 github = module['provider'] == 'github'
 if github:
