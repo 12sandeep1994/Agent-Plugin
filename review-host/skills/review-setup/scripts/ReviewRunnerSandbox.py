@@ -714,9 +714,10 @@ def inspect_prepared():
 
 
 def clear_stale_index_locks():
-    # A canceled agent command can kill Git mid-refresh (a `git status` did) and leave index.lock behind. Git then
-    # refuses every later commit or reset in this slot, so the slot never frees. Call only while this attempt owns
-    # the slot. Remove only the slot's own per-worktree locks, and only while no process works inside the slot.
+    # A canceled agent command can kill Git mid-refresh (a `git status` did) and leave index.lock behind; a killed
+    # checkout or reset leaves HEAD.lock, ORIG_HEAD.lock or AUTO_MERGE.lock. Git then refuses every later commit or
+    # reset in this slot, so the slot never frees. Call only while this attempt owns the slot. Remove only the slot's
+    # own per-worktree locks, and only while no process works inside the slot.
     import time
     inside = os.path.realpath(outer) + os.sep
     for entry in Path('/proc').iterdir():
@@ -728,14 +729,16 @@ def clear_stale_index_locks():
     for checkout in (outer, source):
         if not (checkout / '.git').exists():
             continue
-        lock = Path(run_git_read(checkout, ['rev-parse', '--path-format=absolute', '--git-path', 'index.lock']).stdout.strip())
-        try:
-            age = time.time() - lock.stat().st_mtime
-        except FileNotFoundError:
-            continue
-        if age >= 60:
-            lock.unlink()
-            print(f'Removed stale {lock} ({int(age)}s old; no process in the slot).', file=sys.stderr)
+        names = ['index.lock', 'HEAD.lock', 'ORIG_HEAD.lock', 'AUTO_MERGE.lock']
+        paths = run_git_read(checkout, ['rev-parse', '--path-format=absolute', *(a for n in names for a in ('--git-path', n))])
+        for lock in map(Path, paths.stdout.splitlines()):
+            try:
+                age = time.time() - lock.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if age >= 60:
+                lock.unlink()
+                print(f'Removed stale {lock} ({int(age)}s old; no process in the slot).', file=sys.stderr)
 
 
 def expected_review_branch():
