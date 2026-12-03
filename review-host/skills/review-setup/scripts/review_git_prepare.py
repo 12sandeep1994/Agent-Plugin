@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Mapping
 
@@ -444,6 +445,24 @@ def _verify_postconditions(
     assert_no_git_operation(nested, read_only=True)
 
 
+# A ref transaction holds its lock for moments. Only this slot's prepare writes its temporary ref, under the
+# slot lock and the source-fetch lock, so an older lock is the orphan of a killed fetch (an exec timeout in a
+# metadata stall left one) and would fail every later fetch for the slot with "cannot lock ref".
+_STALE_REF_LOCK_SECONDS = 120
+
+
+def _clear_stale_ref_lock(store: Path, ref: str) -> None:
+    lock = store / f"{ref}.lock"
+    try:
+        age = time.time() - lock.lstat().st_mtime
+    except FileNotFoundError:
+        return
+    if lock.is_symlink() or not lock.is_file() or age < _STALE_REF_LOCK_SECONDS:
+        return
+    lock.unlink(missing_ok=True)
+    print(f"Removed stale {ref}.lock ({int(age)} s old) from the source store.", file=sys.stderr)
+
+
 # ---------------------------------------------------------------------------
 # prepare()
 # ---------------------------------------------------------------------------
@@ -482,6 +501,7 @@ def prepare(
                 tmp_ref = f"refs/review-setup/prepare/{repo_key}-{slot}"
                 with source_lock(pool.store, phase="prepare-fetch"):
                     _ensure_bare_store(pool.store)
+                    _clear_stale_ref_lock(pool.store, tmp_ref)
                     env = _fetch_env(resolved, auth)
                     run_git(
                         pool.store,

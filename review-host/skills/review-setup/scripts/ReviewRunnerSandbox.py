@@ -187,6 +187,84 @@ if phase == 'review-repo-head':
     knowledge = entry[2] if len(entry) == 3 and entry[1] == 'tree' else None
     print(json.dumps({'head': head.stdout.strip(), 'knowledgeBaseTree': knowledge}))
     raise SystemExit(0)
+def folder_manifest(folder):
+    # {relative path: sha256} of the regular files the review commit archives: a nested repository and setup history
+    # are set aside before the commit, so they are left out here too.
+    found, folder = {}, Path(folder)
+    for current, dirs, files in os.walk(folder):
+        here = Path(current)
+        if here != folder and '.git' in dirs + files:
+            dirs[:] = []
+            continue
+        dirs[:] = [name for name in dirs if name != '.git']
+        for name in files:
+            path = here / name
+            if name == '.git' or (here == folder and re.fullmatch(r'setup-history.*\.json', name)):
+                continue
+            if path.is_file() and not path.is_symlink():
+                found[path.relative_to(folder).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return found
+
+
+def await_files(folder, expected, limit, poll=10.0):
+    # Until every expected file reads back here with the same content (extra files are fine), or the limit is spent.
+    # Returns (seconds waited, the files still missing or different).
+    started = time.monotonic()
+    while True:
+        seen = folder_manifest(folder) if Path(folder).is_dir() else {}
+        unmatched = sorted(name for name, digest in expected.items() if seen.get(name) != digest)
+        waited = time.monotonic() - started
+        if not unmatched or waited >= limit:
+            return waited, unmatched
+        time.sleep(min(poll, max(0.0, limit - waited)))
+
+
+if phase == 'review-manifest':
+    # Reviewd:LocalCheckout. Runs in the review thread's own sandbox, which wrote the PR folder through its own mount:
+    # the files as the reviewer left them, which the shared session's commit waits to see (await-artifacts).
+    folder = args.get('directory')
+    if not (isinstance(folder, str) and folder.startswith('/workspace/') and '..' not in Path(folder).parts):
+        raise SystemExit('review-manifest needs the PR folder under /workspace.')
+    print(json.dumps({'files': folder_manifest(Path(folder)) if Path(folder).is_dir() else {}}))
+    raise SystemExit(0)
+if phase == 'local-checkout':
+    # Reviewd:LocalCheckout. Runs in the review thread's own sandbox: a full checkout of the prepared merge in the
+    # container's own disk (/tmp), not the workspace mount, sharing the workspace source store's objects. The
+    # workspace lane stays sparse, and losing the container loses only this copy. Rerunning it (a resume, whose
+    # sandbox may be new) makes or moves the checkout to the merge.
+    store, merge, name = args.get('store'), args.get('merge'), args.get('name')
+    if not (isinstance(store, str) and store and isinstance(merge, str) and re.fullmatch(r'[0-9a-f]{40}', merge)
+            and isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name)):
+        raise SystemExit('local-checkout needs the source store, the prepared merge and the repository name.')
+    started = time.monotonic()
+    target = Path(os.environ.get('REVIEWD_LOCAL_ROOT') or '/tmp/review-local') / name
+    # The store belongs to the workspace's owner, which can differ from the sandbox user.
+    git = ['git', '-c', 'safe.directory=*']
+    steps = [] if (target / '.git').exists() else [
+        ['clone', '-q', '--shared', '--no-checkout', str((root / store).resolve()), str(target)]]
+    steps += [['-C', str(target), 'checkout', '-q', '-f', '--detach', merge], ['-C', str(target), 'clean', '-ffdxq']]
+    # The shared session wrote the merge's objects through its own mount; this session's mount sees them only once
+    # that mount has uploaded them and this one's directory cache has expired. Wait for them, bounded, rather than
+    # failing the review on a lag.
+    deadline = started + float(os.environ.get('REVIEWD_LOCAL_CHECKOUT_WAIT') or 900)
+    missing = re.compile(r'unable to read|bad object|not a valid object|reference is not a tree|could not parse '
+                         r'object|missing (blob|tree|commit)|did not match any|unknown revision')
+    waited, attempts = 0.0, 0
+    for step in steps:
+        while True:
+            done = subprocess.run(git + step, capture_output=True, text=True)
+            attempts += 1
+            if not done.returncode:
+                break
+            pause = min(30.0, 5.0 * attempts, deadline - time.monotonic())
+            if not missing.search(done.stderr) or pause <= 0:
+                raise SystemExit(f'git {step[0] if step[0] != "-C" else step[2]} failed in {target}'
+                                 f' after {waited:.0f} s waiting for the store: ' + done.stderr.strip())
+            time.sleep(pause)
+            waited += pause
+    print(json.dumps({'path': str(target), 'head': merge, 'seconds': round(time.monotonic() - started, 1),
+                      'visibilityWaitSeconds': round(waited, 1)}))
+    raise SystemExit(0)
 mark = marks / f"{args.get('stepOperation')}.agents"
 # Only a step the client can name, in the workspace repository, records a heartbeat a later step-stop can find.
 named = re.fullmatch(r'[0-9a-f]{32}', str(args.get('stepOperation'))) and not common.returncode
@@ -200,6 +278,57 @@ sys.path.insert(0, str(scripts))
 from review_common import ReviewError, ReviewState, SourcePool, repo_slug, safe_path, run_git_read
 from review_pool_admin import select_module_by_name
 
+def lane_sparsity(write):
+    """Reviewd:LocalCheckout keeps this lane's product checkout sparse (top-level files only) from the start.
+
+    The review reads its own full checkout (local-checkout), so the lane's files are never written to the mount.
+    Plain Git sparse checkout, switched on only for this step's Git commands: a new store takes the patterns from a
+    template, a new lane copies the store's on worktree add, and the kit's own reset applies a lane's patterns. With
+    the setting off, a lane left sparse gets full patterns, so the kit's reset fills it again. Pattern files change
+    only in prepare, once the slot is admitted as this step's (write); the kit reads context from Git objects, not
+    the lane's files.
+    """
+    local = os.environ.get('REVIEWD_LOCAL_CHECKOUT') == '1'
+    lane = None
+    if (source / '.git').exists():
+        found = subprocess.run(['git', '-C', str(source), 'rev-parse', '--path-format=absolute', '--git-path',
+                                'info/sparse-checkout'], capture_output=True, text=True)
+        lane = Path(found.stdout.strip()) if found.returncode == 0 and found.stdout.strip() else None
+    shared = pool.store / 'info' / 'sparse-checkout'
+    if not (local or (lane and lane.exists()) or shared.exists()):
+        return
+
+    def put(path, text):
+        if not path.exists() or path.read_text() != text:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fresh = path.with_name(path.name + f'.{os.getpid()}')
+            fresh.write_text(text)
+            os.replace(fresh, path)
+
+    patterns = '/*\n!/*/\n' if local else '/*\n'
+    config = [('core.sparseCheckout', 'true'), ('core.sparseCheckoutCone', 'true')]
+    if write:
+        template = marks.parent / 'reviewd-sparse-template'
+        if local:
+            put(template / 'info' / 'sparse-checkout', patterns)
+            config.append(('init.templateDir', str(template)))
+        if pool.store.is_dir():
+            if local:
+                put(shared, patterns)
+            else:
+                shared.unlink(missing_ok=True)
+        if lane and (local or lane.exists()):
+            put(lane, patterns)
+    count = GIT_CONFIG_BASE
+    for key, value in config:
+        os.environ[f'GIT_CONFIG_KEY_{count}'], os.environ[f'GIT_CONFIG_VALUE_{count}'] = key, value
+        count += 1
+    os.environ['GIT_CONFIG_COUNT'] = str(count)
+
+
+GIT_CONFIG_BASE = int(os.environ.get('GIT_CONFIG_COUNT') or '0')
+
+
 if phase == 'warm':
     # A cold slot's first checkout holds the shared outer Git lock for minutes on a slow workspace, so lanes that
     # prepare together time each other out. The batch warms its slots one at a time before any lane starts; prepare
@@ -211,7 +340,15 @@ if phase == 'warm':
     writable = ReviewState(root)
     pool = SourcePool(writable, module)
     marker = writable.directory / 'reviewd-owners' / f'{pool.repo_key}-{slot}.json'
+    history = None
     with lock_session(1200), writable.lock(shared=True, phase='reviewd-warm'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-warm'):
+        if args.get('historyDepth'):
+            # Reviewd:HistoryDepth: deepen the shared store's baseline once, before any lane, so blame over a PR's
+            # base lines reaches their origin instead of stopping setup with shallow-history warnings (exit 2). Its
+            # fetch prints a progress-log line; keep stdout for this step's JSON result.
+            import contextlib
+            with contextlib.redirect_stdout(sys.stderr):
+                history = pool.prime_history(depth=int(args['historyDepth']))
         previous = json.loads(marker.read_text()) if marker.exists() else None
         if previous and previous.get('state') != 'released':
             reason = 'Native slot has an unreleased reviewd owner.'
@@ -220,7 +357,13 @@ if phase == 'warm':
         else:
             status = _pool_status(root, module, slot)
             reason = (status.get('reason') or status['status']) if status['status'] in ('occupied', 'blocked', 'partial') else None
+        if not reason:
+            # Reviewd:LocalCheckout: the store and the lane take sparse patterns before the first checkout.
+            source = safe_path(safe_path(root, pool.slot_relative_path(slot)), module['path'])
+            lane_sparsity(True)
         result = {'status': 'skipped', 'reason': reason} if reason else {'status': 'warm', **pool.warm([slot])[0]}
+    if history is not None:
+        result['history'] = history
     print(json.dumps(result))
     raise SystemExit(0)
 
@@ -232,6 +375,7 @@ pool = SourcePool(state, module)
 outer = safe_path(root, pool.slot_relative_path(slot))
 source = safe_path(outer, module['path'])
 directory = f'PRs/{repo_slug(repo)}-{pr}'
+lane_sparsity(False)
 github = module['provider'] == 'github'
 if github:
     import review_github
@@ -570,9 +714,10 @@ def inspect_prepared():
 
 
 def clear_stale_index_locks():
-    # A canceled agent command can kill Git mid-refresh (a `git status` did) and leave index.lock behind. Git then
-    # refuses every later commit or reset in this slot, so the slot never frees. Call only while this attempt owns
-    # the slot. Remove only the slot's own per-worktree locks, and only while no process works inside the slot.
+    # A canceled agent command can kill Git mid-refresh (a `git status` did) and leave index.lock behind; a killed
+    # checkout or reset leaves HEAD.lock, ORIG_HEAD.lock or AUTO_MERGE.lock. Git then refuses every later commit or
+    # reset in this slot, so the slot never frees. Call only while this attempt owns the slot. Remove only the slot's
+    # own per-worktree locks, and only while no process works inside the slot.
     import time
     inside = os.path.realpath(outer) + os.sep
     for entry in Path('/proc').iterdir():
@@ -584,14 +729,16 @@ def clear_stale_index_locks():
     for checkout in (outer, source):
         if not (checkout / '.git').exists():
             continue
-        lock = Path(run_git_read(checkout, ['rev-parse', '--path-format=absolute', '--git-path', 'index.lock']).stdout.strip())
-        try:
-            age = time.time() - lock.stat().st_mtime
-        except FileNotFoundError:
-            continue
-        if age >= 60:
-            lock.unlink()
-            print(f'Removed stale {lock} ({int(age)}s old; no process in the slot).', file=sys.stderr)
+        names = ['index.lock', 'HEAD.lock', 'ORIG_HEAD.lock', 'AUTO_MERGE.lock']
+        paths = run_git_read(checkout, ['rev-parse', '--path-format=absolute', *(a for n in names for a in ('--git-path', n))])
+        for lock in map(Path, paths.stdout.splitlines()):
+            try:
+                age = time.time() - lock.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if age >= 60:
+                lock.unlink()
+                print(f'Removed stale {lock} ({int(age)}s old; no process in the slot).', file=sys.stderr)
 
 
 def expected_review_branch():
@@ -966,15 +1113,18 @@ elif phase == 'prepare':
                                                           pool._verified_baseline()))
         atomic_json(marker, owned_marker(previous, args['claimToken'], pr))
         clear_stale_index_locks()
+    lane_sparsity(True)
     # The CLI does not expose prepare's lock_timeout. Use its existing route with a bounded
     # native-lock wait so overlapping source fetches contend locally, not at a batch gate.
+    # One fetch on a slow mount can hold the source lock for minutes, so a 120 s wait failed
+    # queued lanes outright; 600 s stays well inside the prepare step's exec ceiling.
     driver = """import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import review_setup
 from review_git_prepare import prepare
 from review_github import select_provider
-review_setup.prepare = lambda **kwargs: prepare(**kwargs, lock_timeout=120)
+review_setup.prepare = lambda **kwargs: prepare(**kwargs, lock_timeout=600)
 provider = select_provider(Path.cwd(), sys.argv[4], org=sys.argv[2] or None, transport='gateway')
 raise SystemExit(review_setup.route(provider=provider, pr=int(sys.argv[3]), repo=sys.argv[4], slot=int(sys.argv[5]), root=Path.cwd()))
 """
@@ -987,8 +1137,11 @@ raise SystemExit(review_setup.route(provider=provider, pr=int(sys.argv[3]), repo
             warnings = json.loads(setup.stdout).get('warnings') or []
         except (ValueError, AttributeError):
             warnings = []
+        # Warnings first, once each: callers keep only the tail, which must still show setup's own stderr.
+        unique = list(dict.fromkeys(warnings))
         raise ReviewError(f'Setup stopped with exit {setup.returncode}; preserve the slot and inspect it.\n'
-                          + setup.stderr[-4000:] + ''.join(f'\nWarning: {w}' for w in warnings[:20]))
+                          + f'{len(warnings)} context warning(s), {len(unique)} distinct:'
+                          + ''.join(f'\nWarning: {w}' for w in unique[:10]) + '\n' + setup.stderr[-4000:])
     report = json.loads(setup.stdout)
     snapshot = report.get('snapshot') or {}
     if report.get('complete') is not True or snapshot.get('head_sha') != args['head']:
@@ -1008,7 +1161,8 @@ raise SystemExit(review_setup.route(provider=provider, pr=int(sys.argv[3]), repo
             raise ReviewError('Incomplete baseline discussions.')
         baseline = [[thread['id'], comment['id']] for thread in values for comment in thread.get('comments', [])]
     print(json.dumps({'mergeSha': merge, 'contextPath': str(context.relative_to(root)),
-                      'reviewDirectory': str(folder.relative_to(root)), 'baselineComments': baseline}))
+                      'reviewDirectory': str(folder.relative_to(root)), 'baselineComments': baseline,
+                      'sourceStore': str(pool.store.resolve().relative_to(root.resolve()))}))
 elif phase == 'cleanup':
     from review_common import (atomic_json, lock_session, inspect_checkout_preservation,
                                preserve_checkout_generation, verify_preservation_archive,
@@ -1143,6 +1297,16 @@ elif phase == 'verify':
     if merged:
         result['mergedFollowUp'] = merged_follow_up(folder, args['head'])
     print(json.dumps(result))
+elif phase == 'await-artifacts':
+    # Reviewd:LocalCheckout. The reviewer wrote the PR folder from its own session, whose mount can upload those
+    # files after this session last listed the folder; committing then sees a folder that changes under it. Wait,
+    # bounded, until every file the reviewer's session reported (review-manifest) reads back here with the same
+    # content. This never fails: the commit's own inventory check still guards what is archived.
+    folder = safe_path(outer, directory)
+    waited, unmatched = await_files(folder, args.get('files') or {},
+                                    float(os.environ.get('REVIEWD_ARTIFACT_WAIT', '900')))
+    print(json.dumps({'waitSeconds': round(waited, 1), 'expected': len(args.get('files') or {}),
+                      'unmatched': unmatched[:20], 'unmatchedCount': len(unmatched)}))
 elif phase == 'commit':
     inspect_prepared()
     clear_stale_index_locks()

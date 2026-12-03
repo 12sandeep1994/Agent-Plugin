@@ -147,5 +147,23 @@ class PhaseBudgetTests(unittest.TestCase):
         self.assertLessEqual(run.call_args.args[2], 3500 - 60)
 
 
+class StaleRefLockTests(unittest.TestCase):
+    def test_an_orphaned_prepare_ref_lock_is_removed_and_a_fresh_one_kept(self):
+        import tempfile
+
+        ref = "refs/review-setup/prepare/zoran-1"
+        with tempfile.TemporaryDirectory() as store:
+            lock = Path(store) / f"{ref}.lock"
+            lock.parent.mkdir(parents=True)
+            lock.write_text("0" * 40)
+            prepare._clear_stale_ref_lock(Path(store), ref)
+            self.assertTrue(lock.exists())
+            old = time.time() - prepare._STALE_REF_LOCK_SECONDS - 1
+            os.utime(lock, (old, old))
+            prepare._clear_stale_ref_lock(Path(store), ref)
+            self.assertFalse(lock.exists())
+            prepare._clear_stale_ref_lock(Path(store), ref)
+
+
 if __name__ == "__main__":
     unittest.main()
