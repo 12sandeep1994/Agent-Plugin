@@ -21,7 +21,7 @@ The three verbatim skills are generated from AgentV2 (LmDotnetTools). Do not edi
 here; change them upstream and re-sync.
 
 <!-- sync:source-start -->
-Source: AgentV2 `samples/CodeReviewDaemon.Sample/review-host-kit/skills/` at commit `8574335cb05f4e98712e78f87a07287f5506a3cd`.
+Source: AgentV2 `samples/CodeReviewDaemon.Sample/review-host-kit/skills/` at commit `2724f6b3662fca870fad7fe7f44a63695b577b02`.
 <!-- sync:source-end -->
 
 Re-sync from an AgentV2 checkout (copies committed content of `--ref`, default `HEAD`,

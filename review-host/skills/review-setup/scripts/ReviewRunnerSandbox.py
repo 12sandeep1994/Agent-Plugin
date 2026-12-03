@@ -304,8 +304,11 @@ if phase == 'warm':
     with lock_session(1200), writable.lock(shared=True, phase='reviewd-warm'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-warm'):
         if args.get('historyDepth'):
             # Reviewd:HistoryDepth: deepen the shared store's baseline once, before any lane, so blame over a PR's
-            # base lines reaches their origin instead of stopping setup with shallow-history warnings (exit 2).
-            history = pool.prime_history(depth=int(args['historyDepth']))
+            # base lines reaches their origin instead of stopping setup with shallow-history warnings (exit 2). Its
+            # fetch prints a progress-log line; keep stdout for this step's JSON result.
+            import contextlib
+            with contextlib.redirect_stdout(sys.stderr):
+                history = pool.prime_history(depth=int(args['historyDepth']))
         previous = json.loads(marker.read_text()) if marker.exists() else None
         if previous and previous.get('state') != 'released':
             reason = 'Native slot has an unreleased reviewd owner.'
