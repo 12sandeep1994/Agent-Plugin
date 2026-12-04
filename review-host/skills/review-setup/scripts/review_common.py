@@ -49,6 +49,19 @@ class TransientProviderError(ReviewError):
     are never raised as this type."""
 
 
+# How many blamed commits setup checks for the earlier PRs that made them, in batches of 100 (20 queries here).
+# A PR that blames more is still reviewed, with partial history: see partial_history.
+COMMIT_QUERY_LIMIT = 2000
+
+
+def partial_history(pr, limit, commits):
+    """The record, and its one-line warning, of a review that goes ahead with only `limit` of the PR's `commits`
+    blamed commits checked for earlier PRs."""
+    return {"pr": pr, "limit": limit, "commits": commits,
+            "message": f"Reviewing PR {pr} with partial history: commit query limit {limit} reached "
+                       f"({commits} blamed commits, {commits - limit} not checked for earlier PRs)."}
+
+
 # curl exit codes for proxy/host resolution, connection, timeout, TLS handshake,
 # empty reply, and send/receive failures.
 _TRANSIENT_CURL_EXITS = frozenset({5, 6, 7, 28, 35, 52, 55, 56})
@@ -3515,6 +3528,27 @@ def history_coverage(repo: Path, sha: str, *, command=run_git) -> dict:
     return {"complete": True, "covered_depth": len(parents)}
 
 
+def import_cache_history(fetch_store, read_store, read_cache, cache_uri: str, tips: list[str], *,
+                         depth: int, local_args: list[str], event=lambda message: None):
+    """Import the tips' history from the acquisition cache into the source store.
+
+    A plain fetch brings every cache commit below the tips that the store lacks. It stops at commits the store
+    already has, so a store that held a tip (or an ancestor) above its own shallow boundary keeps that boundary,
+    and only then does a --deepen from the cache add history. The deepen is skipped once the store already
+    holds every commit the cache has for the tips: it could add nothing, yet against a complete store it
+    re-sends the whole pack (about 14 min for Nova's 1.2 M objects).
+    """
+    imported = fetch_store([*local_args, "--", cache_uri, *tips])
+    if imported.returncode:
+        return imported
+    wanted = set(read_cache(["rev-list", *tips]).stdout.split())
+    if wanted.issubset(read_store(["rev-list", *tips]).stdout.split()):
+        event("local history import: store holds the cache's history; deepen skipped")
+        return imported
+    event("local history import: deepening the store's shallow history from the cache")
+    return fetch_store([*local_args, f"--deepen={depth}", "--", cache_uri, *tips])
+
+
 def _bounded_fetch_impl(repo: Path, remote: str, refs: list[str], *, depth: int,
                         max_depth: int = 1000000, deepen: bool = False,
                         prime: bool = False) -> subprocess.CompletedProcess:
@@ -3948,10 +3982,12 @@ def _fetch_via_bounded_store(
                             "Concurrent retained root could not be preserved before source import."
                         )
             source_import = True
-            imported = command(common, [*local_args, "--", cache.as_uri(), *tips], check=False)
-            if imported.returncode:
-                return imported
-            expanded = command(common, [*local_args, f"--deepen={depth}", "--", cache.as_uri(), *tips], check=False)
+            expanded = import_cache_history(
+                lambda args: command(common, args, check=False),
+                lambda args: run_git_read(common, args),
+                lambda args: command(cache, args),
+                cache.as_uri(), tips, depth=depth, local_args=local_args, event=session.event,
+            )
             if expanded.returncode:
                 return expanded
             _verify_edges(edges_before, _commit_edges(run_git_read, common))

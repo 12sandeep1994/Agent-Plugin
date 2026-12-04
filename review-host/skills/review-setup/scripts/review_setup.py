@@ -78,6 +78,8 @@ def route(*, provider: ReviewProvider, pr: int, repo: str | None, slot: int, roo
     notes = report.get("notes") or []
     if notes:
         print(f"Context collected with {len(notes)} non-blocking note(s).", file=sys.stderr)
+    if report.get("partial_history"):
+        print(f"WARNING: {report['partial_history']['message']}", file=sys.stderr)
     warnings = report.get("warnings") or []
     if warnings or not report.get("complete", False):
         print(f"Context collected with {len(warnings)} warning(s).", file=sys.stderr)

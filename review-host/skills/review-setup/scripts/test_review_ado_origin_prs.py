@@ -69,6 +69,24 @@ class HistoricalPullRequestTests(unittest.TestCase):
         self.assertNotIn("## Warnings", text)
 
 
+class CommitQueryLimitTests(unittest.TestCase):
+    """Regression: Zoran PR 5968749 blamed over 500 commits, so setup exited 2 on every try and the PR was quarantined."""
+
+    def test_the_limit_reviews_with_partial_history_instead_of_failing(self):
+        commits = [COMMIT, "b" * 40, "c" * 40]
+        result = review_ado._resolve_origin_prs(FakeAdo(), {**SNAPSHOT, "pr_number": 5968749}, commits, max_commits=2)
+        self.assertEqual(([], True), (result["warnings"], result["complete"]))
+        partial = result["partial_history"]
+        self.assertEqual((5968749, 2, 3), (partial["pr"], partial["limit"], partial["commits"]))
+        self.assertIn("Reviewing PR 5968749 with partial history: commit query limit 2 reached", partial["message"])
+        self.assertEqual([partial["message"]], result["notes"])
+        self.assertEqual("not-queried-limit", result["commits"]["c" * 40]["status"])
+
+    def test_within_the_limit_history_is_not_partial(self):
+        result = review_ado._resolve_origin_prs(FakeAdo(), SNAPSHOT, [COMMIT])
+        self.assertIsNone(result["partial_history"])
+
+
 class TransportClassificationTests(unittest.TestCase):
     def request(self, result):
         with patch.object(review_common.subprocess, "run", return_value=result):
@@ -105,13 +123,20 @@ class FakeProvider:
 
 
 class RouterExitCodeTests(unittest.TestCase):
-    def route(self, report):
+    def route(self, report, stderr=None):
         prepared = SimpleNamespace(slot=0, worktree=Path("w"), merge_sha=COMMIT, prepared_at="now")
-        with patch.object(review_setup, "prepare", return_value=prepared), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        with patch.object(review_setup, "prepare", return_value=prepared), redirect_stdout(io.StringIO()), redirect_stderr(stderr or io.StringIO()):
             return review_setup.route(provider=FakeProvider(report), pr=1, repo="Nova", slot=0, root=Path("."))
 
     def test_notes_alone_do_not_fail_setup(self):
         self.assertEqual(0, self.route({"complete": True, "warnings": [], "notes": ["Historical PR 7 metadata is unavailable."]}))
+
+    def test_partial_history_does_not_fail_setup_and_is_logged(self):
+        partial = review_common.partial_history(1, 2000, 2400)
+        stderr = io.StringIO()
+        self.assertEqual(0, self.route({"complete": True, "warnings": [], "notes": [partial["message"]],
+                                        "partial_history": partial}, stderr))
+        self.assertIn("WARNING: Reviewing PR 1 with partial history: commit query limit 2000 reached", stderr.getvalue())
 
     def test_warnings_still_return_2(self):
         report = {"complete": False, "warnings": ["A commit-to-PR query failed."], "notes": ["Historical PR 7 metadata is unavailable."]}

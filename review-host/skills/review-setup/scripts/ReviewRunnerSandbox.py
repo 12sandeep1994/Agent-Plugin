@@ -1162,7 +1162,8 @@ raise SystemExit(review_setup.route(provider=provider, pr=int(sys.argv[3]), repo
         baseline = [[thread['id'], comment['id']] for thread in values for comment in thread.get('comments', [])]
     print(json.dumps({'mergeSha': merge, 'contextPath': str(context.relative_to(root)),
                       'reviewDirectory': str(folder.relative_to(root)), 'baselineComments': baseline,
-                      'sourceStore': str(pool.store.resolve().relative_to(root.resolve()))}))
+                      'sourceStore': str(pool.store.resolve().relative_to(root.resolve())),
+                      **({'partialHistory': report['partial_history']} if report.get('partial_history') else {})}))
 elif phase == 'cleanup':
     from review_common import (atomic_json, lock_session, inspect_checkout_preservation,
                                preserve_checkout_generation, verify_preservation_archive,

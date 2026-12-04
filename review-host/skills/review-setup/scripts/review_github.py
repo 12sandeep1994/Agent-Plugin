@@ -20,11 +20,13 @@ import time
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 from review_common import (
+    COMMIT_QUERY_LIMIT,
     GitTransportAuth,
     PullRequestMoved,
     ResolvedPullRequest,
     ReviewError,
     discover_root,
+    partial_history,
     preflight,
     run_git,
     validate_sha,
@@ -267,7 +269,7 @@ _ORIGIN_FIELD = """    c%d: object(oid: "%s") { ... on Commit { associatedPullRe
 _GRAPHQL_STATUS = {"OPEN": "active", "MERGED": "completed", "CLOSED": "abandoned"}
 
 
-def _origin_prs(client: GitHubClient, commits, *, max_commits=2000, batch=100) -> dict:
+def _origin_prs(client: GitHubClient, commits, *, pr=None, max_commits=COMMIT_QUERY_LIMIT, batch=100) -> dict:
     """Associated PRs for blamed commits, without pretending association is a unique origin.
 
     One GraphQL query per ``batch`` commits: a large PR blames thousands of lines, and one REST call
@@ -275,9 +277,11 @@ def _origin_prs(client: GitHubClient, commits, *, max_commits=2000, batch=100) -
     """
     unique = sorted(set(commits))
     mappings = {commit: {"pr_ids": [], "status": "not-queried-limit"} for commit in unique}
-    pull_requests, warnings = {}, []
+    pull_requests, warnings, notes, partial = {}, [], [], None
     if len(unique) > max_commits:
-        warnings.append(f"Commit query limit {max_commits} reached; provenance is partial.")
+        # Not a warning: the review goes ahead, and says it is reviewing with partial history.
+        partial = partial_history(pr, max_commits, len(unique))
+        notes.append(partial["message"])
     selected = unique[:max_commits]
     for start in range(0, len(selected), batch):
         chunk = selected[start:start + batch]
@@ -309,7 +313,8 @@ def _origin_prs(client: GitHubClient, commits, *, max_commits=2000, batch=100) -
                                                   "status": _GRAPHQL_STATUS.get(row.get("state"), "unknown"),
                                                   "author": (row.get("author") or {}).get("login"),
                                                   "url": row.get("url"), "closed_date": row.get("closedAt")}
-    return {"commits": mappings, "pull_requests": pull_requests, "warnings": warnings, "complete": not warnings}
+    return {"commits": mappings, "pull_requests": pull_requests, "warnings": warnings, "notes": notes,
+            "partial_history": partial, "complete": not warnings}
 
 
 class GitHubProvider:
@@ -361,7 +366,7 @@ class GitHubProvider:
             raise PullRequestMoved(f"PR {resolved.pr} test merge does not combine the current head; re-prepare.")
         base_sha = validate_sha(run_git(worktree, ["merge-base", parents[1], snapshot["head_sha"]]).stdout.strip())
         changes = _collect_file_changes(worktree, base_sha, snapshot["head_sha"], current_pr=resolved.pr)
-        provenance = _origin_prs(self.client, changes["historical_commits"])
+        provenance = _origin_prs(self.client, changes["historical_commits"], pr=resolved.pr)
         issues = _linked_issues(self.client, snapshot)
         discussion = _discussion(self.client, resolved.pr)
         post = live_state(fetch_pr(self.client, resolved.pr))
@@ -371,6 +376,7 @@ class GitHubProvider:
         return {"snapshot": snapshot, "base_sha": base_sha, "collected_at": datetime.now(timezone.utc).isoformat(),
                 "linked_issues": issues, "discussion": discussion, "files": changes["files"],
                 "history": _history(changes, provenance), "warnings": warnings,
+                "notes": provenance["notes"], "partial_history": provenance["partial_history"],
                 "complete": changes["complete"] and provenance["complete"] and issues["complete"]}
 
 

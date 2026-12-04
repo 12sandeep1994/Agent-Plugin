@@ -36,6 +36,7 @@ import time
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 from review_common import (
+    COMMIT_QUERY_LIMIT,
     AdoClient,
     GitTransportAuth,
     PullRequestMoved,
@@ -46,6 +47,7 @@ from review_common import (
     TransientProviderError,
     canonical_repo_name,
     discover_root,
+    partial_history,
     preflight,
     read_submodules,
     run_git,
@@ -773,15 +775,17 @@ def _collect_file_changes(source_root, base_sha, head_sha, *, current_pr, contex
             "warnings": warnings, "complete": not warnings}
 
 
-def _resolve_origin_prs(client, snapshot, commits, *, max_commits=500, sleep=time.sleep):
+def _resolve_origin_prs(client, snapshot, commits, *, max_commits=COMMIT_QUERY_LIMIT, sleep=time.sleep):
     """Resolve all associated PRs, without pretending association is a unique origin."""
     if max_commits < 1:
         raise ReviewError("Commit query limit must be positive.")
     unique = sorted({_commit(commit, "blamed") for commit in commits})
     mappings = {commit: {"pr_ids": [], "status": "not-queried-limit"} for commit in unique}
-    warnings, pull_requests = [], {}
+    warnings, notes, pull_requests, partial = [], [], {}, None
     if len(unique) > max_commits:
-        warnings.append(f"Commit query limit {max_commits} reached; provenance is partial.")
+        # Not a warning: the review goes ahead, and says it is reviewing with partial history.
+        partial = partial_history(snapshot.get("pr_number"), max_commits, len(unique))
+        notes.append(partial["message"])
     selected = unique[:max_commits]
     for offset in range(0, len(selected), 100):
         batch = selected[offset:offset + 100]
@@ -808,7 +812,6 @@ def _resolve_origin_prs(client, snapshot, commits, *, max_commits=500, sleep=tim
             for commit in batch:
                 mappings[commit]["status"] = "query-failed"
     numbers = sorted({number for mapping in mappings.values() for number in mapping["pr_ids"]})
-    notes = []
     for number in numbers:
         try:
             raw = _get_historical_pr(client, snapshot, number, sleep=sleep)
@@ -824,7 +827,8 @@ def _resolve_origin_prs(client, snapshot, commits, *, max_commits=500, sleep=tim
             notes.append(f"Historical PR {number} metadata is unavailable.")
             pull_requests[str(number)] = {"id": number, "status": "metadata-unavailable"}
     _event("origin_prs_collected", commits=len(unique), pull_requests=len(pull_requests), warnings=len(warnings), notes=len(notes))
-    return {"commits": mappings, "pull_requests": pull_requests, "warnings": warnings, "notes": notes, "complete": not warnings}
+    return {"commits": mappings, "pull_requests": pull_requests, "warnings": warnings, "notes": notes,
+            "partial_history": partial, "complete": not warnings}
 
 
 _HISTORICAL_PR_RETRY_DELAYS = (1.0, 2.0)
@@ -861,14 +865,15 @@ def _history(changes, provenance):
             "pull_requests": pull_requests, "complete": provenance["complete"]}
 
 
-def _build_context_report(client, snapshot, source_root, base_sha, *, context_lines=3, max_work_items=2000, max_depth=64, max_commits=500):
+def _build_context_report(client, snapshot, source_root, base_sha, *, context_lines=3, max_work_items=2000, max_depth=64,
+                          max_commits=COMMIT_QUERY_LIMIT):
     work_items = _collect_work_items(client, snapshot, max_work_items=max_work_items, max_depth=max_depth)
     changes = _collect_file_changes(source_root, base_sha, snapshot["head_sha"], current_pr=snapshot["pr_number"], context_lines=context_lines)
     provenance = _resolve_origin_prs(client, snapshot, changes["historical_commits"], max_commits=max_commits)
     return {"snapshot": snapshot, "base_sha": base_sha, "collected_at": datetime.now(timezone.utc).isoformat(),
             "work_items": work_items, "files": changes["files"], "history": _history(changes, provenance),
             "warnings": work_items["warnings"] + changes["warnings"] + provenance["warnings"],
-            "notes": provenance["notes"],
+            "notes": provenance["notes"], "partial_history": provenance["partial_history"],
             "complete": work_items["complete"] and changes["complete"] and provenance["complete"]}
 
 

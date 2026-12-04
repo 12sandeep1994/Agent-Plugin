@@ -103,9 +103,13 @@ class OriginPrTests(unittest.TestCase):
         self.assertEqual(result["commits"][self.commits[249]], {"pr_ids": [5], "status": "associated"})
         self.assertEqual(result["pull_requests"]["5"]["status"], "completed")
 
-    def test_the_commit_limit_still_marks_provenance_partial(self):
-        result = review_github._origin_prs(FakeGraphQL(), self.commits, max_commits=200)
-        self.assertFalse(result["complete"])
+    def test_the_commit_limit_reviews_with_partial_history_instead_of_failing(self):
+        result = review_github._origin_prs(FakeGraphQL(), self.commits, pr=7, max_commits=200)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["warnings"], [])
+        self.assertEqual((result["partial_history"]["pr"], result["partial_history"]["limit"],
+                          result["partial_history"]["commits"]), (7, 200, 250))
+        self.assertEqual(result["notes"], [result["partial_history"]["message"]])
         self.assertEqual(result["commits"][self.commits[249]]["status"], "not-queried-limit")
 
     def test_a_failed_batch_or_unknown_commit_is_a_warning_not_a_silent_gap(self):
