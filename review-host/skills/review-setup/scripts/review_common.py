@@ -43,6 +43,10 @@ class CommandNotStartedError(ReviewError):
     """Pre-spawn failure: this invocation definitely did not launch a command."""
 
 
+class LockWaitTimeout(ReviewError):
+    """A lifecycle lock stayed held by someone else past this call's lock budget; nothing was done under it."""
+
+
 class TransientProviderError(ReviewError):
     """A provider request failed in a way that may clear on retry: a timeout, a
     connection failure, or HTTP 429/5xx. Authentication and other 4xx failures
@@ -802,7 +806,7 @@ def _scoped_lock(
                 session.charge(now - charged_through)
                 charged_through = now
                 if session.remaining() <= 0:
-                    raise ReviewError(
+                    raise LockWaitTimeout(
                         _lock_timeout_message(resource, scope, session, path)
                     )
             try:
@@ -812,7 +816,7 @@ def _scoped_lock(
                     session.charge(acquired_at - charged_through)
                     if session.remaining() <= 0:
                         fcntl.flock(fd, fcntl.LOCK_UN)
-                        raise ReviewError(
+                        raise LockWaitTimeout(
                             _lock_timeout_message(resource, scope, session, path)
                         )
                 break
@@ -845,7 +849,7 @@ def _scoped_lock(
                     )
                     last_heartbeat = now
                 if not wait or session.remaining() <= 0:
-                    raise ReviewError(
+                    raise LockWaitTimeout(
                         _lock_timeout_message(resource, scope, session, path)
                     ) from None
                 # Jitter prevents synchronized contenders from retrying in

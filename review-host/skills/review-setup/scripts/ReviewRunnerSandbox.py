@@ -615,6 +615,13 @@ def slot_not_idle(reason):
     sys.exit(3)
 
 
+def source_busy(reason):
+    # A lock wait timed out before anything destructive ran (another lane's fetch or a long prime held it), and the
+    # slot is as it was before admission. The caller releases its claim and requeues the PR instead of holding it.
+    print(json.dumps({'status': 'source-busy', 'reason': reason}))
+    sys.exit(3)
+
+
 def admit_baseline(verify):
     # An idle slot off the idle baseline (a commit to the store's main strands every idle slot behind it) is not
     # usable as is, and admission never repairs it. It is refused like a held slot, so an automatic run releases
@@ -1095,24 +1102,31 @@ elif phase == 'inspect-prepared':
     print(json.dumps({'headSha': args['head'], 'mergeSha': merge}))
 elif phase == 'prepare':
     live()
-    from review_common import atomic_json, lock_session
+    from review_common import LockWaitTimeout, atomic_json, lock_session
     from review_git_prepare import _verify_postconditions
     writable = ReviewState(root)
     pool = SourcePool(writable, module)
     marker = writable.directory / 'reviewd-owners' / f'{pool.repo_key}-{slot}.json'
     # Native prepare can clean destructively. Admit only an already idle slot; never repair a predecessor.
-    with lock_session(120), writable.lock(shared=True, phase='reviewd-admit'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-admit'):
-        previous = json.loads(marker.read_text()) if marker.exists() else None
-        if previous and previous.get('state') != 'released':
-            slot_not_idle('Native slot has an unreleased reviewd owner.')
-        if state.prepared_slot_path(pool.repo_key, slot).exists() or writable.load_pool_run(pool.repo_key, slot, dry_run=True) is not None:
-            slot_not_idle('Native slot retains an owner; explicit owner cleanup is required.')
-        if outer.exists():
-            admit_baseline(lambda: _verify_postconditions(writable, pool, outer, source,
-                                                          run_git_read(root, ['rev-parse', 'HEAD']).stdout.strip(),
-                                                          pool._verified_baseline()))
-        atomic_json(marker, owned_marker(previous, args['claimToken'], pr))
-        clear_stale_index_locks()
+    admitted = False
+    try:
+        with lock_session(120), writable.lock(shared=True, phase='reviewd-admit'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-admit'):
+            previous = json.loads(marker.read_text()) if marker.exists() else None
+            if previous and previous.get('state') != 'released':
+                slot_not_idle('Native slot has an unreleased reviewd owner.')
+            if state.prepared_slot_path(pool.repo_key, slot).exists() or writable.load_pool_run(pool.repo_key, slot, dry_run=True) is not None:
+                slot_not_idle('Native slot retains an owner; explicit owner cleanup is required.')
+            if outer.exists():
+                admit_baseline(lambda: _verify_postconditions(writable, pool, outer, source,
+                                                              run_git_read(root, ['rev-parse', 'HEAD']).stdout.strip(),
+                                                              pool._verified_baseline()))
+            atomic_json(marker, owned_marker(previous, args['claimToken'], pr))
+            admitted = True
+            clear_stale_index_locks()
+    except LockWaitTimeout as busy:
+        if admitted:
+            raise
+        source_busy(f'Admission lock wait timed out: {busy}')
     lane_sparsity(True)
     # The CLI does not expose prepare's lock_timeout. Use its existing route with a bounded
     # native-lock wait so overlapping source fetches contend locally, not at a batch gate.
@@ -1122,15 +1136,31 @@ elif phase == 'prepare':
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import review_setup
-from review_git_prepare import prepare
+from review_git_prepare import PrepareBusy, prepare
 from review_github import select_provider
 review_setup.prepare = lambda **kwargs: prepare(**kwargs, lock_timeout=600)
 provider = select_provider(Path.cwd(), sys.argv[4], org=sys.argv[2] or None, transport='gateway')
-raise SystemExit(review_setup.route(provider=provider, pr=int(sys.argv[3]), repo=sys.argv[4], slot=int(sys.argv[5]), root=Path.cwd()))
+try:
+    raise SystemExit(review_setup.route(provider=provider, pr=int(sys.argv[3]), repo=sys.argv[4], slot=int(sys.argv[5]), root=Path.cwd()))
+except PrepareBusy as busy:
+    print(busy, file=sys.stderr)
+    raise SystemExit(75)
 """
     setup = subprocess.run([sys.executable, '-c', driver, str(scripts),
                             '' if github else 'https://dev.azure.com/' + args['org'], str(pr), repo, str(slot)],
                            capture_output=True, text=True)
+    if setup.returncode == 75:
+        # Prepare timed out on a lock before touching the slot. Hand the slot back exactly as admission found it.
+        with lock_session(120), writable.lock(shared=True, phase='reviewd-admit'), writable.slot_lock(pool.repo_key, slot, phase='reviewd-admit'):
+            mine = json.loads(marker.read_text()) if marker.exists() else None
+            if not mine or mine.get('claimToken') != args['claimToken']:
+                raise ReviewError('Prepare was busy, but the slot owner changed; preserve the slot and inspect it.\n'
+                                  + setup.stderr[-4000:])
+            if previous is None:
+                marker.unlink()
+            else:
+                atomic_json(marker, previous)
+        source_busy(setup.stderr.strip()[-1000:] or 'A source lock stayed held past the prepare lock wait.')
     if setup.returncode != 0:
         # Setup's stderr names the failed step and its report names any context warnings; keep both.
         try:

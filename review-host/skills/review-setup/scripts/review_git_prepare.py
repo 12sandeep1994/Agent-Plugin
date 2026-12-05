@@ -40,6 +40,7 @@ from typing import Mapping
 
 from review_common import (
     GitTransportAuth,
+    LockWaitTimeout,
     PrepareResult,
     ResolvedPullRequest,
     ReviewError,
@@ -467,6 +468,10 @@ def _clear_stale_ref_lock(store: Path, ref: str) -> None:
 # prepare()
 # ---------------------------------------------------------------------------
 
+class PrepareBusy(LockWaitTimeout):
+    """A lock wait timed out before Step 3; the slot was not touched, so the caller may retry later."""
+
+
 def prepare(
     *,
     root: Path,
@@ -474,6 +479,25 @@ def prepare(
     slot: int,
     auth: GitTransportAuth | None,
     lock_timeout: float = 0,
+) -> PrepareResult:
+    stage = {"destructive": False}
+    try:
+        return _prepare(root=root, resolved=resolved, slot=slot, auth=auth,
+                        lock_timeout=lock_timeout, stage=stage)
+    except LockWaitTimeout as exc:
+        if stage["destructive"] or isinstance(exc, PrepareBusy):
+            raise
+        raise PrepareBusy(str(exc), exc.code) from exc
+
+
+def _prepare(
+    *,
+    root: Path,
+    resolved: ResolvedPullRequest,
+    slot: int,
+    auth: GitTransportAuth | None,
+    lock_timeout: float,
+    stage: dict,
 ) -> PrepareResult:
     state = ReviewState(root)
     with lock_session(lock_timeout):
@@ -513,6 +537,7 @@ def prepare(
                     )
 
                 # Step 3: topology-aware destructive cleanup + checkout.
+                stage["destructive"] = True
                 _prepare_outer(state, outer, root_head)
                 _prepare_nested(state, pool, nested, merge_sha)
 

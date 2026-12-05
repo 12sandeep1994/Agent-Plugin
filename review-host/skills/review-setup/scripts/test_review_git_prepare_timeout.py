@@ -165,5 +165,40 @@ class StaleRefLockTests(unittest.TestCase):
             prepare._clear_stale_ref_lock(Path(store), ref)
 
 
+class PrepareBusyTests(unittest.TestCase):
+    """A lock wait that times out before the slot is touched is retryable; one after Step 3 began is not."""
+
+    def _prepare(self, destructive):
+        def fake(*, stage, **kwargs):
+            stage["destructive"] = destructive
+            raise common.LockWaitTimeout("prepare-fetch lock busy")
+
+        with patch.object(prepare, "_prepare", side_effect=fake):
+            prepare.prepare(root=Path("/root"), resolved=MagicMock(), slot=0, auth=None)
+
+    def test_a_lock_timeout_before_step_3_is_prepare_busy(self):
+        with self.assertRaises(prepare.PrepareBusy) as raised:
+            self._prepare(False)
+        self.assertIn("prepare-fetch lock busy", str(raised.exception))
+
+    def test_a_lock_timeout_after_step_3_began_stays_a_plain_timeout(self):
+        with self.assertRaises(common.LockWaitTimeout) as raised:
+            self._prepare(True)
+        self.assertNotIsInstance(raised.exception, prepare.PrepareBusy)
+
+    def test_a_held_lock_past_its_budget_raises_lock_wait_timeout(self):
+        import fcntl
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "source.lock"
+            with open(path, "w") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                with common.lock_session(0.2):
+                    with self.assertRaises(common.LockWaitTimeout):
+                        with common._scoped_lock(path, kind="compatibility", resource="compatibility", scope="repo"):
+                            pass
+
+
 if __name__ == "__main__":
     unittest.main()
